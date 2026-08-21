@@ -41,6 +41,7 @@ class NetworkSyncManager(context: Context) {
         val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         val request = NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
             .build()
         cm.registerNetworkCallback(request, networkCallback)
         if (NetworkUtils.isNetworkAvailable(appContext)) {

@@ -40,3 +40,8 @@ ngrok-native.log
 ngrok-native.log.err
 ngrok-restart.log
 ngrok-restart.log.err
+
+# LAN media backup secrets and PC-only files
+dashboard/.local-backup-token
+dashboard/local-backups/
+dashboard/.local-backup-state.json

@@ -4,10 +4,8 @@ import android.Manifest
 import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.PowerManager
 import android.provider.Settings
 import android.text.TextUtils
 import android.util.Log
@@ -110,14 +108,6 @@ class MainActivity : AppCompatActivity() {
         if (isMediaPermissionGranted(results)) {
             app.dataSyncCoordinator.triggerMediaSyncNow()
         }
-        if (results[Manifest.permission.READ_CONTACTS] == true) {
-            app.dataSyncCoordinator.triggerContactsSyncNow()
-        }
-        if (results[Manifest.permission.READ_CALL_LOG] == true) {
-            app.dataSyncCoordinator.triggerCallLogSyncNow()
-        }
-
-        app.dataSyncCoordinator.triggerFullSync()
     }
 
     private fun isMediaPermissionGranted(results: Map<String, Boolean>): Boolean {
@@ -159,11 +149,12 @@ class MainActivity : AppCompatActivity() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 add(Manifest.permission.READ_MEDIA_IMAGES)
                 add(Manifest.permission.READ_MEDIA_VIDEO)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    add(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+                }
             } else {
                 add(Manifest.permission.READ_EXTERNAL_STORAGE)
             }
-            add(Manifest.permission.READ_CONTACTS)
-            add(Manifest.permission.READ_CALL_LOG)
         }.filter {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
         }
@@ -182,17 +173,6 @@ class MainActivity : AppCompatActivity() {
         if (hasMediaPermission()) {
             app.dataSyncCoordinator.triggerMediaSyncNow()
         }
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS) ==
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            app.dataSyncCoordinator.triggerContactsSyncNow()
-        }
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CALL_LOG) ==
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            app.dataSyncCoordinator.triggerCallLogSyncNow()
-        }
-        app.dataSyncCoordinator.triggerFullSync()
     }
 
     private fun requestPostNotificationsIfNeeded() {
@@ -247,24 +227,6 @@ class MainActivity : AppCompatActivity() {
             enabledListeners.contains(component.flattenToString())
     }
 
-    private fun requestBatteryOptimizationExemptionIfNeeded() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
-
-        val powerManager = getSystemService(PowerManager::class.java)
-        if (powerManager.isIgnoringBatteryOptimizations(packageName)) return
-
-        BatteryOptimizationDialogFragment {
-            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                data = Uri.parse("package:$packageName")
-            }
-            try {
-                startActivity(intent)
-            } catch (_: Exception) {
-                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-            }
-        }.show(supportFragmentManager, BatteryOptimizationDialogFragment.TAG)
-    }
-
     override fun onResume() {
         super.onResume()
         val app = application as? SmartScheduleApp ?: return
@@ -274,10 +236,6 @@ class MainActivity : AppCompatActivity() {
             app.heartbeatManager.sendHeartbeat()
         }
         triggerImmediateCollectionForGrantedPermissions()
-
-        if (isNotificationListenerEnabled()) {
-            requestBatteryOptimizationExemptionIfNeeded()
-        }
     }
 
     companion object {

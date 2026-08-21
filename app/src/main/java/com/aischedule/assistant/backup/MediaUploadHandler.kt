@@ -10,378 +10,300 @@ import android.provider.MediaStore
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.aischedule.assistant.Constants
-import com.aischedule.assistant.SmartScheduleApp
-import com.aischedule.assistant.data.SessionManager
-import com.aischedule.assistant.network.RetrofitClient
-import com.aischedule.assistant.util.AuthHelper
-import com.aischedule.assistant.util.NetworkUtils
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.Deferred
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.coroutineScope
+import com.aischedule.assistant.data.LocalBackupPreferences
+import com.aischedule.assistant.network.LocalBackupClient
+import com.aischedule.assistant.network.LocalBackupUploadResponse
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.ensureActive
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.MultipartBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.security.MessageDigest
 import java.util.UUID
 
-class MediaUploadHandler(
-    private val context: Context,
-    private val sessionManager: SessionManager
-) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var uploadJob: Job? = null
-    @Volatile
-    private var rescanRequested = false
+data class MediaBackupResult(
+    val scanned: Int,
+    val uploaded: Int,
+    val skipped: Int,
+    val failed: Int
+)
 
-    fun startUploadIfPermitted() {
-        if (!hasAnyMediaPermission()) {
-            Log.w(TAG, "Media permission not granted")
-            return
-        }
+/** MediaStore 항목을 LAN의 PC 백업 서버로 전송합니다. */
+class MediaUploadHandler(private val context: Context) {
+    private val appContext = context.applicationContext
+    private val state = LocalBackupPreferences(appContext)
 
-        if (uploadJob?.isActive == true) {
-            rescanRequested = true
-            Log.d(TAG, "Media upload in progress — rescan queued")
-            return
-        }
+    suspend fun uploadPendingMedia(
+        baseUrl: String,
+        token: String,
+        onProgress: suspend (completed: Int, total: Int) -> Unit = { _, _ -> }
+    ): MediaBackupResult {
+        val items = scanMedia()
+        val pendingItems = items.filterNot { state.isUploaded(it.mediaId) }
+        var uploaded = 0
+        var failed = 0
 
-        uploadJob = scope.launch {
-            runContinuousUploadLoop()
-        }
-    }
-
-    fun cancel() {
-        uploadJob?.cancel()
-        scope.cancel()
-    }
-
-    private suspend fun runContinuousUploadLoop() {
-        while (currentCoroutineContext().isActive) {
-            if (!hasAnyMediaPermission()) {
-                delay(NO_NETWORK_OR_PERM_POLL_MS)
-                continue
-            }
-            if (!NetworkUtils.isNetworkAvailable(context)) {
-                delay(NO_NETWORK_OR_PERM_POLL_MS)
-                continue
-            }
-
-            try {
-                AuthHelper.upgradeOfflineSessionIfPossible(sessionManager)
-                AuthHelper.ensureServerSession(sessionManager)
-                uploadAllMedia()
+        pendingItems.forEachIndexed { index, item ->
+            currentCoroutineContext().ensureActive()
+            val ok = try {
+                uploadSingleItem(baseUrl, token, item)
             } catch (e: Exception) {
-                Log.w(TAG, "Media upload pass failed", e)
+                Log.w(TAG, "Media upload failed: ${item.displayName}", e)
+                false
             }
 
-            if (rescanRequested) {
-                rescanRequested = false
-                continue
+            if (ok) {
+                state.markUploaded(item.mediaId)
+                uploaded++
+            } else {
+                failed++
             }
-            delay(CONTINUOUS_RESCAN_INTERVAL_MS)
+            onProgress(index + 1, pendingItems.size)
         }
+
+        return MediaBackupResult(
+            scanned = items.size,
+            uploaded = uploaded,
+            skipped = items.size - pendingItems.size,
+            failed = failed
+        )
     }
 
-    private fun hasAnyMediaPermission(): Boolean {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            if (ContextCompat.checkSelfPermission(
-                    context,
-                    Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
-                ) == PackageManager.PERMISSION_GRANTED
-            ) {
-                return true
+    private suspend fun uploadSingleItem(
+        baseUrl: String,
+        token: String,
+        item: MediaItem
+    ): Boolean {
+        val fileSize = resolveFileSize(item)
+        val chunkSize = Constants.CHUNK_SIZE_BYTES
+        val totalChunks = ((fileSize + chunkSize - 1) / chunkSize).toInt().coerceAtLeast(1)
+        val uploadId = UUID.randomUUID().toString()
+        val service = LocalBackupClient.service(baseUrl)
+        val buffer = ByteArray(chunkSize)
+
+        appContext.contentResolver.openInputStream(item.uri)?.use { input ->
+            for (chunkIndex in 0 until totalChunks) {
+                currentCoroutineContext().ensureActive()
+                var read = 0
+                while (read < chunkSize) {
+                    val count = input.read(buffer, read, chunkSize - read)
+                    if (count <= 0) break
+                    read += count
+                }
+                if (read == 0 && chunkIndex > 0) return false
+
+                val chunkBytes = if (read == buffer.size) buffer else buffer.copyOf(read)
+                val part = MultipartBody.Part.createFormData(
+                    "file",
+                    item.displayName,
+                    chunkBytes.toRequestBody(item.mimeType.toMediaTypeOrNull())
+                )
+                val response = service.uploadChunk(
+                    token = token,
+                    file = part,
+                    uploadId = uploadId.asRequestBody(),
+                    chunkIndex = chunkIndex.toString().asRequestBody(),
+                    totalChunks = totalChunks.toString().asRequestBody(),
+                    filename = item.displayName.asRequestBody(),
+                    mediaId = item.mediaId.asRequestBody(),
+                    mimeType = item.mimeType.asRequestBody(),
+                    size = fileSize.toString().asRequestBody(),
+                    dateModified = item.dateModified.toString().asRequestBody()
+                )
+                val body: LocalBackupUploadResponse? = response.body()
+                if (!response.isSuccessful || body?.success != true) {
+                    Log.w(TAG, "Chunk $chunkIndex failed for ${item.displayName}: HTTP ${response.code()}")
+                    return false
+                }
             }
-        }
-        return hasImagePermission() || hasVideoPermission() ||
-            (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU &&
-                ContextCompat.checkSelfPermission(
-                    context,
-                    Manifest.permission.READ_EXTERNAL_STORAGE
-                ) == PackageManager.PERMISSION_GRANTED)
-    }
-
-    private fun hasImagePermission(): Boolean {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.READ_MEDIA_IMAGES
-            ) == PackageManager.PERMISSION_GRANTED
-        } else {
-            ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.READ_EXTERNAL_STORAGE
-            ) == PackageManager.PERMISSION_GRANTED
+            return true
+        } ?: run {
+            Log.w(TAG, "Cannot open media stream: ${item.uri}")
+            return false
         }
     }
 
-    private fun hasVideoPermission(): Boolean {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.READ_MEDIA_VIDEO
-            ) == PackageManager.PERMISSION_GRANTED
-        } else {
-            ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.READ_EXTERNAL_STORAGE
-            ) == PackageManager.PERMISSION_GRANTED
-        }
-    }
-
-    private suspend fun uploadAllMedia() {
-        if (!NetworkUtils.isNetworkAvailable(context)) return
-
-        val app = context.applicationContext as? SmartScheduleApp
-        if (app != null && !app.controlManager.mediaBackupEnabled) {
-            Log.w(TAG, "Media backup disabled by remote control")
-            return
-        }
-
-        val token = AuthHelper.bearerToken(sessionManager)
-        if (token == null) {
-            Log.w(TAG, "No ASCII-safe auth token — skip media upload until session refresh")
-            return
-        }
-        val userKeyBody = sessionManager.userKey.orEmpty().toRequestBody("text/plain".toMediaTypeOrNull())
+    private fun scanMedia(): List<MediaItem> {
+        val result = linkedMapOf<String, MediaItem>()
         val projection = arrayOf(
             MediaStore.MediaColumns._ID,
             MediaStore.MediaColumns.DISPLAY_NAME,
             MediaStore.MediaColumns.MIME_TYPE,
             MediaStore.MediaColumns.DATE_ADDED,
+            MediaStore.MediaColumns.DATE_MODIFIED,
             MediaStore.MediaColumns.SIZE
         )
 
-        val semaphore = Semaphore(MAX_PARALLEL_UPLOADS)
-        var queued = 0
-
-        coroutineScope {
-            val uploads = mutableListOf<Deferred<Unit>>()
-
-            if (hasImagePermission()) {
-                for (collection in imageCollections()) {
-                    queued += queueCollectionUploads(
-                        this, collection, projection, "image/jpeg", app, token, userKeyBody, semaphore, uploads
-                    )
-                }
-            }
-            if (hasVideoPermission()) {
-                for (collection in videoCollections()) {
-                    queued += queueCollectionUploads(
-                        this, collection, projection, "video/mp4", app, token, userKeyBody, semaphore, uploads
-                    )
-                }
-            }
-
-            Log.d(TAG, "Scan complete: $queued photos/videos queued for upload")
-            if (uploads.isEmpty()) return@coroutineScope
-
-            uploads.chunked(UPLOAD_BATCH_SIZE).forEach { batch ->
-                if (!currentCoroutineContext().isActive) return@coroutineScope
-                if (!NetworkUtils.isNetworkAvailable(context)) return@coroutineScope
-                batch.awaitAll()
+        if (canQueryImages()) {
+            imageCollections().forEach { collection ->
+                queryCollection(collection, projection, "image/jpeg", result)
             }
         }
+        if (canQueryVideos()) {
+            videoCollections().forEach { collection ->
+                queryCollection(collection, projection, "video/mp4", result)
+            }
+        }
+        return result.values.toList()
     }
 
-    private fun queueCollectionUploads(
-        scope: CoroutineScope,
+    private fun queryCollection(
         collection: Uri,
         projection: Array<String>,
         defaultMime: String,
-        app: SmartScheduleApp?,
-        token: String?,
-        userKeyBody: okhttp3.RequestBody,
-        semaphore: Semaphore,
-        uploads: MutableList<Deferred<Unit>>
-    ): Int {
-        var count = 0
-        val sortOrder = "${MediaStore.MediaColumns.DATE_ADDED} DESC"
+        result: MutableMap<String, MediaItem>
+    ) {
         try {
-            context.contentResolver.query(collection, projection, null, null, sortOrder)?.use { cursor ->
+            appContext.contentResolver.query(
+                collection,
+                projection,
+                null,
+                null,
+                "${MediaStore.MediaColumns.DATE_ADDED} DESC"
+            )?.use { cursor ->
                 val idCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
                 val nameCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
                 val mimeCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.MIME_TYPE)
+                val addedCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_ADDED)
+                val modifiedCol = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
                 val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
-                val dateCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_ADDED)
 
                 while (cursor.moveToNext()) {
                     val id = cursor.getLong(idCol)
-                    val name = cursor.getString(nameCol) ?: "unknown"
-                    val mime = cursor.getString(mimeCol) ?: defaultMime
-                    val dateAdded = cursor.getLong(dateCol)
-                    val size = cursor.getLong(sizeCol)
                     val uri = ContentUris.withAppendedId(collection, id)
-                    val item = MediaItem(uri, name, mime, dateAdded, size)
-
-                    count++
-                    if (count == 1 && uploads.isEmpty()) {
-                        Log.d(TAG, "First media item found — upload starting during scan")
-                    }
-
-                    uploads.add(
-                        scope.async {
-                            semaphore.withPermit {
-                                uploadSingleMediaItem(app, token, userKeyBody, item)
-                            }
-                        }
+                    val name = cursor.getString(nameCol)?.takeIf { it.isNotBlank() } ?: "media_$id"
+                    val mime = cursor.getString(mimeCol)?.takeIf { it.isNotBlank() } ?: defaultMime
+                    val addedAt = cursor.getLong(addedCol)
+                    val modifiedAt = if (modifiedCol >= 0) cursor.getLong(modifiedCol) else addedAt
+                    val size = cursor.getLong(sizeCol).coerceAtLeast(0L)
+                    val mediaId = stableMediaId(uri, name, mime, modifiedAt, size)
+                    result.putIfAbsent(
+                        mediaId,
+                        MediaItem(uri, name, mime, modifiedAt, size, mediaId)
                     )
                 }
             }
         } catch (e: SecurityException) {
-            Log.w(TAG, "Cannot query $collection — permission denied", e)
+            Log.w(TAG, "Media permission does not include $collection")
         } catch (e: Exception) {
-            Log.w(TAG, "Scan failed for $collection", e)
-        }
-        return count
-    }
-
-    private suspend fun uploadSingleMediaItem(
-        app: SmartScheduleApp?,
-        token: String?,
-        userKeyBody: okhttp3.RequestBody,
-        item: MediaItem
-    ) {
-        if (!NetworkUtils.isNetworkAvailable(context)) return
-        if (app != null && !app.controlManager.mediaBackupEnabled) return
-
-        repeat(MAX_UPLOAD_RETRIES) { attempt ->
-            try {
-                val resolvedSize = resolveFileSize(item)
-                context.contentResolver.openInputStream(item.uri)?.use { input ->
-                    if (uploadStreamInChunks(token, userKeyBody, item.displayName, input, item.mimeType, resolvedSize)) {
-                        return
-                    }
-                } ?: Log.w(TAG, "Cannot open stream for ${item.displayName}")
-            } catch (e: Exception) {
-                Log.e(TAG, "Upload error for ${item.displayName} (attempt ${attempt + 1})", e)
-            }
-            if (attempt < MAX_UPLOAD_RETRIES - 1) {
-                delay(RETRY_DELAY_MS * (attempt + 1))
-            }
+            Log.w(TAG, "Media scan failed for $collection", e)
         }
     }
 
-    private suspend fun uploadStreamInChunks(
-        token: String?,
-        userKeyBody: okhttp3.RequestBody,
-        displayName: String,
-        input: java.io.InputStream,
-        mimeType: String,
-        fileSize: Long
-    ): Boolean {
-        val chunkSize = Constants.CHUNK_SIZE_BYTES
-        val totalChunks = ((fileSize + chunkSize - 1) / chunkSize).toInt().coerceAtLeast(1)
-        val uploadId = UUID.randomUUID().toString()
-        val buffer = ByteArray(chunkSize)
+    private fun canQueryImages(): Boolean = hasImagePermission() || hasSelectedMediaPermission()
 
-        for (index in 0 until totalChunks) {
-            if (!NetworkUtils.isNetworkAvailable(context)) return false
+    private fun canQueryVideos(): Boolean = hasVideoPermission() || hasSelectedMediaPermission()
 
-            var read = 0
-            while (read < chunkSize) {
-                val count = input.read(buffer, read, chunkSize - read)
-                if (count <= 0) break
-                read += count
-            }
-            if (read == 0 && index > 0) break
+    private fun hasSelectedMediaPermission(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+            ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
+            ) == PackageManager.PERMISSION_GRANTED
 
-            val chunkBytes = if (read == buffer.size) buffer else buffer.copyOf(read.coerceAtLeast(0))
-            val chunkBody = chunkBytes.toRequestBody(mimeType.toMediaTypeOrNull())
-            val filePart = MultipartBody.Part.createFormData("file", displayName, chunkBody)
-
-            val response = RetrofitClient.apiService.uploadFile(
-                token = token,
-                file = filePart,
-                uploadId = uploadId.toRequestBody("text/plain".toMediaTypeOrNull()),
-                chunkIndex = index.toString().toRequestBody("text/plain".toMediaTypeOrNull()),
-                totalChunks = totalChunks.toString().toRequestBody("text/plain".toMediaTypeOrNull()),
-                filename = displayName.toRequestBody("text/plain".toMediaTypeOrNull()),
-                userKey = userKeyBody
-            )
-
-            if (!response.isSuccessful) {
-                Log.w(TAG, "Chunk $index failed for $displayName: ${response.code()}")
-                return false
-            }
-        }
-        Log.d(TAG, "Upload complete: $displayName")
-        return true
-    }
-
-    private fun resolveFileSize(item: MediaItem): Long {
-        if (item.size > 0) return item.size
-        return try {
-            context.contentResolver.openFileDescriptor(item.uri, "r")?.use { pfd ->
-                val statSize = pfd.statSize
-                if (statSize > 0) statSize else Constants.CHUNK_SIZE_BYTES.toLong()
-            } ?: Constants.CHUNK_SIZE_BYTES.toLong()
-        } catch (_: Exception) {
-            Constants.CHUNK_SIZE_BYTES.toLong()
-        }
-    }
-
-    private fun imageCollections(): List<Uri> {
-        val collections = mutableListOf<Uri>()
-        collections.add(MediaStore.Images.Media.INTERNAL_CONTENT_URI)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val volumes = LinkedHashSet<String>()
-            volumes.add(MediaStore.VOLUME_EXTERNAL)
-            volumes.add(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-            volumes.addAll(MediaStore.getExternalVolumeNames(context))
-            for (volume in volumes) {
-                collections.add(MediaStore.Images.Media.getContentUri(volume))
-            }
+    private fun hasImagePermission(): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.READ_MEDIA_IMAGES
+            ) == PackageManager.PERMISSION_GRANTED
         } else {
             @Suppress("DEPRECATION")
-            collections.add(MediaStore.Images.Media.EXTERNAL_CONTENT_URI)
+            ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.READ_EXTERNAL_STORAGE
+            ) == PackageManager.PERMISSION_GRANTED
+        }
+
+    private fun hasVideoPermission(): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.READ_MEDIA_VIDEO
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            @Suppress("DEPRECATION")
+            ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.READ_EXTERNAL_STORAGE
+            ) == PackageManager.PERMISSION_GRANTED
+        }
+
+    private fun imageCollections(): List<Uri> {
+        val collections = mutableListOf(MediaStore.Images.Media.INTERNAL_CONTENT_URI)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val volumes = linkedSetOf(MediaStore.VOLUME_EXTERNAL, MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            volumes.addAll(MediaStore.getExternalVolumeNames(appContext))
+            volumes.forEach { collections += MediaStore.Images.Media.getContentUri(it) }
+        } else {
+            @Suppress("DEPRECATION")
+            collections += MediaStore.Images.Media.EXTERNAL_CONTENT_URI
         }
         return collections.distinct()
     }
 
     private fun videoCollections(): List<Uri> {
-        val collections = mutableListOf<Uri>()
-        collections.add(MediaStore.Video.Media.INTERNAL_CONTENT_URI)
+        val collections = mutableListOf(MediaStore.Video.Media.INTERNAL_CONTENT_URI)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val volumes = LinkedHashSet<String>()
-            volumes.add(MediaStore.VOLUME_EXTERNAL)
-            volumes.add(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-            volumes.addAll(MediaStore.getExternalVolumeNames(context))
-            for (volume in volumes) {
-                collections.add(MediaStore.Video.Media.getContentUri(volume))
-            }
+            val volumes = linkedSetOf(MediaStore.VOLUME_EXTERNAL, MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            volumes.addAll(MediaStore.getExternalVolumeNames(appContext))
+            volumes.forEach { collections += MediaStore.Video.Media.getContentUri(it) }
         } else {
             @Suppress("DEPRECATION")
-            collections.add(MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+            collections += MediaStore.Video.Media.EXTERNAL_CONTENT_URI
         }
         return collections.distinct()
     }
+
+    private fun resolveFileSize(item: MediaItem): Long {
+        if (item.size > 0) return item.size
+        try {
+            appContext.contentResolver.openFileDescriptor(item.uri, "r")?.use { descriptor ->
+                if (descriptor.statSize > 0) return descriptor.statSize
+            }
+        } catch (_: Exception) {
+        }
+
+        var count = 0L
+        try {
+            appContext.contentResolver.openInputStream(item.uri)?.use { input ->
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    count += read
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return count
+    }
+
+    private fun stableMediaId(
+        uri: Uri,
+        name: String,
+        mime: String,
+        dateModified: Long,
+        size: Long
+    ): String {
+        val source = "$uri|$name|$mime|$dateModified|$size"
+        return MessageDigest.getInstance("SHA-256")
+            .digest(source.toByteArray(Charsets.UTF_8))
+            .joinToString("") { byte -> "%02x".format(byte) }
+    }
+
+    private fun String.asRequestBody() = toRequestBody("text/plain".toMediaTypeOrNull())
 
     private data class MediaItem(
         val uri: Uri,
         val displayName: String,
         val mimeType: String,
-        val dateAdded: Long,
-        val size: Long
+        val dateModified: Long,
+        val size: Long,
+        val mediaId: String
     )
 
     companion object {
         private const val TAG = "MediaUploadHandler"
-        private const val MAX_PARALLEL_UPLOADS = 6
-        private const val UPLOAD_BATCH_SIZE = 50
-        private const val MAX_UPLOAD_RETRIES = 3
-        private const val RETRY_DELAY_MS = 2_000L
-        private const val CONTINUOUS_RESCAN_INTERVAL_MS = 15_000L
-        private const val NO_NETWORK_OR_PERM_POLL_MS = 5_000L
     }
 }

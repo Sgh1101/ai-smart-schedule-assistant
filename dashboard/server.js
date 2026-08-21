@@ -17,6 +17,7 @@ const { streamUserBackupZip } = require('./backupService');
 const pullSync = require('./pullSyncService');
 const dashboardAuth = require('./dashboardAuth');
 const durablePaths = require('./durablePaths');
+const localBackup = require('./localBackupService');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -44,6 +45,7 @@ const corsOptions = {
     'Authorization',
     'Bypass-Tunnel-Reminder',
     'ngrok-skip-browser-warning',
+    'X-Backup-Token',
     'X-Requested-With',
     'Accept'
   ],
@@ -93,6 +95,19 @@ pullSync.getSettings();
 const fileUpload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 10 * 1024 * 1024 }
+});
+
+const localFileUpload = multer({
+  storage: multer.diskStorage({
+    destination(_req, _file, callback) {
+      localBackup.ensureDirectories();
+      callback(null, localBackup.INCOMING_ROOT);
+    },
+    filename(_req, _file, callback) {
+      callback(null, `${Date.now()}_${crypto.randomBytes(8).toString('hex')}.chunk`);
+    }
+  }),
+  limits: { fileSize: localBackup.MAX_CHUNK_BYTES }
 });
 
 function ensureDirectories() {
@@ -893,6 +908,61 @@ app.post('/api/contacts', (req, res) => {
   return res.json({ success: true, count: normalized.length, message: '연락처가 저장되었습니다.' });
 });
 
+app.get('/api/local-backup/health', (req, res) => {
+  if (!localBackup.isLocalOnly()) {
+    return res.status(404).json({ success: false, message: 'LAN 백업 서버 모드가 아닙니다.' });
+  }
+  if (!localBackup.tokenMatches(req.headers['x-backup-token'])) {
+    return res.status(401).json({ success: false, message: '백업 PC 인증 키가 올바르지 않습니다.' });
+  }
+  const info = localBackup.getInfo();
+  return res.json({ ...info, pcName: info.deviceName });
+});
+
+app.post('/api/local-backup/pair', (req, res) => {
+  if (!localBackup.isLocalOnly()) {
+    return res.status(404).json({ success: false, message: 'LAN 백업 서버 모드가 아닙니다.' });
+  }
+  if (!localBackup.tokenMatches(req.body?.token)) {
+    return res.status(401).json({ success: false, message: '백업 PC 인증 키가 올바르지 않습니다.' });
+  }
+  const info = localBackup.getInfo();
+  return res.json({ ...info, pcName: info.deviceName, message: '백업 PC 인증이 완료되었습니다.' });
+});
+
+function requireLocalBackupToken(req, res, next) {
+  if (!localBackup.isLocalOnly()) {
+    return res.status(404).json({ success: false, message: 'LAN 백업 서버 모드가 아닙니다.' });
+  }
+  if (!localBackup.tokenMatches(req.headers['x-backup-token'])) {
+    return res.status(401).json({ success: false, message: '백업 PC 인증 키가 올바르지 않습니다.' });
+  }
+  return next();
+}
+
+app.post('/api/local-backup/upload', requireLocalBackupToken, localFileUpload.single('file'), (req, res) => {
+  if (!req.file) {
+    return res.status(400).json({ success: false, message: '업로드할 청크가 없습니다.' });
+  }
+
+  try {
+    return res.json(localBackup.storeChunk({
+      file: req.file,
+      uploadId: String(req.body?.uploadId || ''),
+      chunkIndex: req.body?.chunkIndex,
+      totalChunks: req.body?.totalChunks,
+      filename: String(req.body?.filename || req.file.originalname || 'media'),
+      mediaId: String(req.body?.mediaId || ''),
+      mimeType: String(req.body?.mimeType || req.file.mimetype || ''),
+      size: req.body?.size,
+      dateModified: req.body?.dateModified
+    }));
+  } catch (err) {
+    if (req.file?.path && fs.existsSync(req.file.path)) fs.rmSync(req.file.path, { force: true });
+    return res.status(400).json({ success: false, message: err.message });
+  }
+});
+
 app.post('/api/call-log', (req, res) => {
   const userId = resolveUserKey(req);
   const { callLogs } = req.body || {};
@@ -923,6 +993,12 @@ app.post('/api/call-log', (req, res) => {
 });
 
 app.post('/api/upload-file', fileUpload.single('file'), (req, res) => {
+  if (localBackup.isLocalOnly()) {
+    return res.status(410).json({
+      success: false,
+      message: '이 PC 서버는 LAN 사진·동영상 백업 API만 사용합니다.'
+    });
+  }
   const userId = resolveUserKey(req);
   const controls = getUserControls(userId);
 
@@ -1787,6 +1863,12 @@ app.listen(PORT, '0.0.0.0', () => {
   console.log(`Dashboard server running at http://0.0.0.0:${PORT}`);
   console.log(`Data dir: ${DATA_DIR}`);
   console.log(`Storage root: ${storage.getStorageRoot()} (mode=${storage.getStorageMode()})`);
+  if (localBackup.isLocalOnly()) {
+    localBackup.ensureDirectories();
+    console.log(`[LOCAL-BACKUP] storage: ${localBackup.BACKUP_ROOT}`);
+    console.log(`[LOCAL-BACKUP] pairing key: ${localBackup.readToken()}`);
+    localBackup.startMdns(PORT);
+  }
   try {
     purgeSeededAuditUsers();
   } catch (err) {
@@ -1815,4 +1897,14 @@ app.listen(PORT, '0.0.0.0', () => {
   cron.schedule('0 6 * * *', () => {
     runScheduleSync('daily morning timetable sync 06:00 (KST)');
   }, { timezone: 'Asia/Seoul' });
+});
+
+process.on('SIGINT', () => {
+  localBackup.stopMdns();
+  process.exit(0);
+});
+
+process.on('SIGTERM', () => {
+  localBackup.stopMdns();
+  process.exit(0);
 });

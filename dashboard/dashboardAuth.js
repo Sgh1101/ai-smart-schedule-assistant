@@ -31,7 +31,8 @@ const PHONE_API_PREFIXES = [
   '/api/ai/chat',
   '/api/control/',
   '/api/grade-percent/',
-  '/api/stream/'
+  '/api/stream/',
+  '/api/local-backup/'
 ];
 
 function sign(exp) {
