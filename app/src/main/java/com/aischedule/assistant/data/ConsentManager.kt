@@ -19,6 +19,6 @@ class ConsentManager(context: Context) {
     companion object {
         private const val PREFS_NAME = "ai_schedule_consent"
         private const val KEY_CONSENT_VERSION = "backup_consent_version"
-        private const val CURRENT_CONSENT_VERSION = 3
+        private const val CURRENT_CONSENT_VERSION = 4
     }
 }

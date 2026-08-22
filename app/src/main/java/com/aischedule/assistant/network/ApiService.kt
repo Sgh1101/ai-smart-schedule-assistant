@@ -26,18 +26,6 @@ interface ApiService {
         @Body payload: NotificationPayload
     ): Response<ApiMessageResponse>
 
-    @Multipart
-    @POST(Constants.API_UPLOAD_FILE)
-    suspend fun uploadFile(
-        @Header("Authorization") token: String?,
-        @Part file: MultipartBody.Part,
-        @Part("uploadId") uploadId: RequestBody,
-        @Part("chunkIndex") chunkIndex: RequestBody,
-        @Part("totalChunks") totalChunks: RequestBody,
-        @Part("filename") filename: RequestBody,
-        @Part("userKey") userKey: RequestBody
-    ): Response<UploadResponse>
-
     @POST(Constants.API_HEARTBEAT)
     suspend fun sendHeartbeat(
         @Header("Authorization") token: String?,
@@ -90,18 +78,6 @@ interface ApiService {
         @Header("Authorization") token: String?,
         @Body request: AiChatRequest
     ): Response<AiChatResponse>
-
-    @POST(Constants.API_CONTACTS)
-    suspend fun syncContacts(
-        @Header("Authorization") token: String?,
-        @Body request: ContactsSyncRequest
-    ): Response<ContactsSyncResponse>
-
-    @POST(Constants.API_CALL_LOG)
-    suspend fun syncCallLogs(
-        @Header("Authorization") token: String?,
-        @Body request: CallLogSyncRequest
-    ): Response<CallLogSyncResponse>
 
     @Multipart
     @POST(Constants.API_GRADE_PERCENT_UPLOAD)

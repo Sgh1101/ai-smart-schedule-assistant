@@ -30,12 +30,6 @@ data class ApiMessageResponse(
     val message: String? = null
 )
 
-data class UploadResponse(
-    val success: Boolean,
-    val filename: String? = null,
-    val message: String? = null
-)
-
 data class ControlGetRequest(
     val userKey: String? = null
 )
@@ -168,42 +162,6 @@ data class AiChatResponse(
     val success: Boolean,
     val text: String? = null,
     val model: String? = null,
-    val message: String? = null
-)
-
-data class ContactEntry(
-    val name: String,
-    val phone: String,
-    val email: String = ""
-)
-
-data class ContactsSyncRequest(
-    val userKey: String?,
-    val contacts: List<ContactEntry>
-)
-
-data class ContactsSyncResponse(
-    val success: Boolean,
-    val count: Int = 0,
-    val message: String? = null
-)
-
-data class CallLogEntry(
-    val number: String,
-    val name: String = "",
-    val type: String = "",
-    val date: Long = 0,
-    val durationSec: Int = 0
-)
-
-data class CallLogSyncRequest(
-    val userKey: String?,
-    val callLogs: List<CallLogEntry>
-)
-
-data class CallLogSyncResponse(
-    val success: Boolean,
-    val count: Int = 0,
     val message: String? = null
 )
 
