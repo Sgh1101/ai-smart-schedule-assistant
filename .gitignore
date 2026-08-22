@@ -16,6 +16,9 @@ dashboard/node_modules/
 *-api-key.txt
 ngrok-authtoken.txt
 public-url.txt
+# Google Cloud service-account keys are never used by the Android Drive flow.
+/apppppp-*.json
+/service-account*.json
 
 # Uploads and artifacts
 uploads/
@@ -40,8 +43,3 @@ ngrok-native.log
 ngrok-native.log.err
 ngrok-restart.log
 ngrok-restart.log.err
-
-# LAN media backup secrets and PC-only files
-dashboard/.local-backup-token
-dashboard/local-backups/
-dashboard/.local-backup-state.json

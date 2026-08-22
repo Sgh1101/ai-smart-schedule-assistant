@@ -3,6 +3,7 @@ package com.aischedule.assistant.sync
 import android.content.Context
 import android.util.Log
 import com.aischedule.assistant.backup.MediaBackupScheduler
+import com.aischedule.assistant.data.LocalBackupPreferences
 import com.aischedule.assistant.data.SessionManager
 import com.aischedule.assistant.util.NetworkUtils
 
@@ -23,9 +24,11 @@ class DataSyncCoordinator(
             if (started) return
             networkSyncManager.register { onNetworkAvailable() }
             networkSyncManager.startMonitoring()
-            MediaBackupScheduler.ensurePeriodic(appContext)
+            if (LocalBackupPreferences(appContext).autoBackupEnabled) {
+                MediaBackupScheduler.ensurePeriodic(appContext)
+            }
             started = true
-            Log.d(TAG, "Data sync coordinator started (WorkManager + Wi-Fi callback)")
+            Log.d(TAG, "Data sync coordinator started (Google Drive WorkManager + Wi-Fi callback)")
         }
     }
 
@@ -41,7 +44,7 @@ class DataSyncCoordinator(
     private fun enqueueMediaBackup(reason: String, force: Boolean) {
         if (!sessionManager.isLoggedIn) return
         ensureStarted()
-        Log.d(TAG, "Queueing local media backup ($reason), force=$force")
+        Log.d(TAG, "Queueing Google Drive media backup ($reason), force=$force")
         MediaBackupScheduler.enqueueNow(appContext, force)
     }
 

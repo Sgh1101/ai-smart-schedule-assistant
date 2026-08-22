@@ -17,9 +17,6 @@ class ConsentActivity : AppCompatActivity() {
     private val checkboxes by lazy {
         listOf(
             binding.cbNotifications,
-            binding.cbMedia,
-            binding.cbContacts,
-            binding.cbCallLog,
             binding.cbNetwork,
             binding.cbPrivacy
         )

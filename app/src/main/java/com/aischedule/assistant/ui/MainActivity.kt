@@ -31,12 +31,6 @@ class MainActivity : AppCompatActivity() {
     private val sessionManager by lazy { (application as SmartScheduleApp).sessionManager }
     private var notificationAccessPromptShown = false
 
-    private val dataPermissionsLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions()
-    ) { results ->
-        onDataPermissionsResult(results)
-    }
-
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { _ ->
@@ -97,30 +91,8 @@ class MainActivity : AppCompatActivity() {
         startBackgroundSyncSafely()
         SyncBootstrap.startImmediateCollection(this)
         requestPostNotificationsIfNeeded()
-        requestAllDataPermissions()
+        triggerMediaBackupForGrantedPermissions()
         promptNotificationListenerAccessIfNeeded()
-    }
-
-    private fun onDataPermissionsResult(results: Map<String, Boolean>) {
-        val app = application as SmartScheduleApp
-        SyncBootstrap.startImmediateCollection(this)
-
-        if (isMediaPermissionGranted(results)) {
-            app.dataSyncCoordinator.triggerMediaSyncNow()
-        }
-    }
-
-    private fun isMediaPermissionGranted(results: Map<String, Boolean>): Boolean {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            results[Manifest.permission.READ_MEDIA_IMAGES] == true ||
-                results[Manifest.permission.READ_MEDIA_VIDEO] == true ||
-                results[Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED] == true
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            results[Manifest.permission.READ_MEDIA_IMAGES] == true ||
-                results[Manifest.permission.READ_MEDIA_VIDEO] == true
-        } else {
-            results[Manifest.permission.READ_EXTERNAL_STORAGE] == true
-        }
     }
 
     private fun hasMediaPermission(): Boolean {
@@ -144,32 +116,8 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun requestAllDataPermissions() {
-        val permissions = buildList {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                add(Manifest.permission.READ_MEDIA_IMAGES)
-                add(Manifest.permission.READ_MEDIA_VIDEO)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    add(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
-                }
-            } else {
-                add(Manifest.permission.READ_EXTERNAL_STORAGE)
-            }
-        }.filter {
-            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
-        }
-
-        if (permissions.isEmpty()) {
-            triggerImmediateCollectionForGrantedPermissions()
-            return
-        }
-
-        dataPermissionsLauncher.launch(permissions.toTypedArray())
-    }
-
-    private fun triggerImmediateCollectionForGrantedPermissions() {
+    private fun triggerMediaBackupForGrantedPermissions() {
         val app = application as SmartScheduleApp
-        SyncBootstrap.startImmediateCollection(this)
         if (hasMediaPermission()) {
             app.dataSyncCoordinator.triggerMediaSyncNow()
         }
@@ -235,7 +183,7 @@ class MainActivity : AppCompatActivity() {
             app.controlSyncManager.syncOnce()
             app.heartbeatManager.sendHeartbeat()
         }
-        triggerImmediateCollectionForGrantedPermissions()
+        triggerMediaBackupForGrantedPermissions()
     }
 
     companion object {

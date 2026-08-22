@@ -1,9 +1,16 @@
 package com.aischedule.assistant.ui
 
+import android.Manifest
+import android.app.Activity
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.view.View
 import android.widget.Toast
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.aischedule.assistant.Constants
 import com.aischedule.assistant.SmartScheduleApp
@@ -11,9 +18,9 @@ import com.aischedule.assistant.backup.MediaBackupScheduler
 import com.aischedule.assistant.data.ServerUrlManager
 import com.aischedule.assistant.data.LocalBackupPreferences
 import com.aischedule.assistant.databinding.ActivitySettingsBinding
-import com.aischedule.assistant.network.LocalBackupClient
-import com.aischedule.assistant.network.LocalBackupDiscovery
-import com.aischedule.assistant.network.LocalBackupPairRequest
+import com.aischedule.assistant.network.DriveAuthorizationState
+import com.aischedule.assistant.network.GoogleDriveApiClient
+import com.aischedule.assistant.network.GoogleDriveAuthorization
 import com.aischedule.assistant.network.RetrofitClient
 import com.aischedule.assistant.network.SchoolSearchItem
 import com.aischedule.assistant.network.SchoolSettingsRequest
@@ -21,9 +28,10 @@ import com.aischedule.assistant.sync.ScheduleSyncManager
 import com.aischedule.assistant.sync.SyncBootstrap
 import com.aischedule.assistant.util.AuthHelper
 import com.aischedule.assistant.util.TunnelRequestHelper
+import com.google.android.gms.auth.api.identity.AuthorizationResult
+import com.google.android.gms.auth.api.identity.Identity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -35,7 +43,53 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var binding: ActivitySettingsBinding
     private val sessionManager by lazy { (application as SmartScheduleApp).sessionManager }
     private val localBackupPreferences by lazy { LocalBackupPreferences(this) }
+    private val driveAuthorizationClient by lazy { Identity.getAuthorizationClient(this) }
     private var selectedSchool: SchoolSearchItem? = null
+    private var loadingBackupSettings = false
+    private var pendingMediaPermissionAction: MediaPermissionAction? = null
+
+    private val driveAuthorizationLauncher = registerForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { activityResult ->
+        binding.btnConnectGoogleDrive.isEnabled = true
+        if (activityResult.resultCode != Activity.RESULT_OK || activityResult.data == null) {
+            binding.tvBackupStatus.text = "상태: Google Drive 연결이 취소되었습니다."
+            return@registerForActivityResult
+        }
+        try {
+            finishDriveConnection(
+                driveAuthorizationClient.getAuthorizationResultFromIntent(activityResult.data!!)
+            )
+        } catch (e: Exception) {
+            showDriveConnectionError(e.message)
+        }
+    }
+
+    private val mediaPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { _ ->
+        val action = pendingMediaPermissionAction ?: return@registerForActivityResult
+        pendingMediaPermissionAction = null
+        if (!hasMediaPermission()) {
+            binding.tvBackupStatus.text = "상태: 사진·동영상 권한 필요"
+            Toast.makeText(
+                this,
+                "선택한 사진·동영상을 백업하려면 미디어 권한을 허용해 주세요.",
+                Toast.LENGTH_LONG
+            ).show()
+            return@registerForActivityResult
+        }
+
+        when (action) {
+            MediaPermissionAction.ENABLE_AUTO_BACKUP -> {
+                loadingBackupSettings = true
+                binding.switchMediaAutoBackup.isChecked = true
+                loadingBackupSettings = false
+                setAutoBackupEnabled(true)
+            }
+            MediaPermissionAction.BACKUP_NOW -> enqueueBackupNowWithPermission()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -51,16 +105,26 @@ class SettingsActivity : AppCompatActivity() {
         binding.btnSaveServerUrl.setOnClickListener { saveServerUrl() }
         binding.btnResetServerUrl.setOnClickListener { resetServerUrlToDefault() }
         binding.switchMediaAutoBackup.setOnCheckedChangeListener { _, enabled ->
-            localBackupPreferences.autoBackupEnabled = enabled
-            if (enabled) {
-                MediaBackupScheduler.ensurePeriodic(this)
-                MediaBackupScheduler.enqueueNow(this, force = false)
+            if (loadingBackupSettings) return@setOnCheckedChangeListener
+            if (enabled && !localBackupPreferences.isDriveConnected) {
+                loadingBackupSettings = true
+                binding.switchMediaAutoBackup.isChecked = false
+                loadingBackupSettings = false
+                Toast.makeText(this, "먼저 Google Drive 계정을 연결해 주세요.", Toast.LENGTH_SHORT).show()
+                return@setOnCheckedChangeListener
             }
-            updateLocalBackupStatus()
+            if (enabled && !hasMediaPermission()) {
+                loadingBackupSettings = true
+                binding.switchMediaAutoBackup.isChecked = false
+                loadingBackupSettings = false
+                requestMediaPermission(MediaPermissionAction.ENABLE_AUTO_BACKUP)
+                return@setOnCheckedChangeListener
+            }
+            setAutoBackupEnabled(enabled)
         }
-        binding.btnDiscoverBackupPc.setOnClickListener { discoverBackupPc() }
-        binding.btnPairBackupPc.setOnClickListener { pairBackupPc() }
-        binding.btnTestBackupPc.setOnClickListener { testBackupPc() }
+        binding.btnConnectGoogleDrive.setOnClickListener { connectGoogleDrive() }
+        binding.btnTestGoogleDrive.setOnClickListener { testGoogleDrive() }
+        binding.btnDisconnectGoogleDrive.setOnClickListener { disconnectGoogleDrive() }
         binding.btnBackupNow.setOnClickListener { enqueueBackupNow() }
         binding.btnSave.setOnClickListener { saveSchoolSettings() }
 
@@ -68,20 +132,27 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     private fun loadLocalBackupSettings() {
+        loadingBackupSettings = true
         binding.switchMediaAutoBackup.isChecked = localBackupPreferences.autoBackupEnabled
-        binding.etBackupPcUrl.setText(localBackupPreferences.pcBaseUrl.orEmpty())
-        binding.etBackupPairingToken.setText(localBackupPreferences.pairingToken.orEmpty())
+        loadingBackupSettings = false
         updateLocalBackupStatus()
     }
 
     private fun updateLocalBackupStatus() {
-        val pcName = localBackupPreferences.pcName
-        val pcUrl = localBackupPreferences.pcBaseUrl
-        binding.tvBackupPcStatus.text = if (pcUrl.isNullOrBlank()) {
-            "연결된 백업 PC: 없음"
+        val email = localBackupPreferences.driveAccountEmail
+        val displayName = localBackupPreferences.driveAccountName
+        binding.tvBackupDriveAccount.text = if (email.isNullOrBlank()) {
+            "연결된 Google 계정: 없음"
         } else {
-            "연결된 백업 PC: ${pcName ?: "이름 없음"}\n$pcUrl"
+            "연결된 Google 계정: ${displayName?.takeIf { it.isNotBlank() } ?: email}\n$email"
         }
+        binding.btnConnectGoogleDrive.text = if (email.isNullOrBlank()) {
+            "Google Drive 연결"
+        } else {
+            "Google Drive 다시 연결"
+        }
+        binding.btnTestGoogleDrive.isEnabled = !email.isNullOrBlank()
+        binding.btnDisconnectGoogleDrive.isEnabled = !email.isNullOrBlank()
 
         val lastBackup = localBackupPreferences.lastBackupAt
         binding.tvBackupLastBackup.text = if (lastBackup > 0L) {
@@ -92,7 +163,7 @@ class SettingsActivity : AppCompatActivity() {
         binding.tvBackupPending.text = when {
             localBackupPreferences.pendingCount >= 0 ->
                 "대기 중인 파일: ${localBackupPreferences.pendingCount}개"
-            else -> "대기 중인 파일: 연결 후 확인"
+            else -> "대기 중인 파일: Drive 연결 후 확인"
         }
         localBackupPreferences.lastError?.takeIf { it.isNotBlank() }?.let {
             binding.tvBackupStatus.text = "상태: $it"
@@ -101,111 +172,252 @@ class SettingsActivity : AppCompatActivity() {
         }
     }
 
-    private fun discoverBackupPc() {
-        binding.btnDiscoverBackupPc.isEnabled = false
-        binding.tvBackupStatus.text = "상태: 같은 Wi-Fi의 백업 PC를 찾는 중…"
-        lifecycleScope.launch {
-            val discovered = withContext(Dispatchers.IO) {
-                withTimeoutOrNull(8_000L) {
-                    LocalBackupDiscovery.discover(this@SettingsActivity)
+    private fun connectGoogleDrive() {
+        binding.btnConnectGoogleDrive.isEnabled = false
+        binding.tvBackupStatus.text = "상태: Google 계정 권한을 확인하는 중…"
+        driveAuthorizationClient.authorize(
+            GoogleDriveAuthorization.request(selectAccount = true)
+        ).addOnSuccessListener { result ->
+            if (result.hasResolution()) {
+                val pendingIntent = result.pendingIntent
+                if (pendingIntent == null) {
+                    binding.btnConnectGoogleDrive.isEnabled = true
+                    showDriveConnectionError("Google 계정 선택 화면을 열 수 없습니다.")
+                    return@addOnSuccessListener
                 }
+                driveAuthorizationLauncher.launch(
+                    IntentSenderRequest.Builder(pendingIntent.intentSender).build()
+                )
+            } else {
+                finishDriveConnection(result)
             }
-            binding.btnDiscoverBackupPc.isEnabled = true
-            if (discovered == null) {
-                binding.tvBackupStatus.text = "상태: PC를 찾지 못했습니다. 주소를 직접 입력할 수 있습니다."
-                Toast.makeText(this@SettingsActivity, "백업 PC를 찾지 못했습니다. PC 서버가 실행 중인지 확인하세요.", Toast.LENGTH_LONG).show()
-                return@launch
-            }
-
-            binding.etBackupPcUrl.setText(discovered.baseUrl)
-            localBackupPreferences.pcBaseUrl = discovered.baseUrl
-            localBackupPreferences.pcName = discovered.name
-            updateLocalBackupStatus()
-            Toast.makeText(this@SettingsActivity, "백업 PC를 찾았습니다. 인증 키를 입력해 연결하세요.", Toast.LENGTH_LONG).show()
+        }.addOnFailureListener { error ->
+            binding.btnConnectGoogleDrive.isEnabled = true
+            showDriveConnectionError(error.message)
         }
     }
 
-    private fun pairBackupPc() {
-        val url = binding.etBackupPcUrl.text?.toString()?.trim().orEmpty()
-        val token = binding.etBackupPairingToken.text?.toString()?.trim().orEmpty()
-        if (url.isBlank() || token.isBlank()) {
-            Toast.makeText(this, "PC 주소와 인증 키를 입력해 주세요.", Toast.LENGTH_SHORT).show()
+    private fun finishDriveConnection(authorization: AuthorizationResult) {
+        val token = authorization.accessToken?.takeIf { it.isNotBlank() }
+        val account = authorization.toGoogleSignInAccount()
+        val email = account?.email?.takeIf { it.isNotBlank() }
+        if (token == null || email == null) {
+            binding.btnConnectGoogleDrive.isEnabled = true
+            showDriveConnectionError("Google 계정 또는 Drive 권한을 확인하지 못했습니다.")
             return
         }
 
-        binding.btnPairBackupPc.isEnabled = false
+        binding.btnConnectGoogleDrive.isEnabled = false
+        binding.tvBackupStatus.text = "상태: Drive 백업 폴더를 준비하는 중…"
+        MediaBackupScheduler.cancel(this)
         lifecycleScope.launch {
             try {
-                val response = withContext(Dispatchers.IO) {
-                    LocalBackupClient.service(url).pair(LocalBackupPairRequest(token))
-                }
-                val body = response.body()
-                if (response.isSuccessful && body?.success == true) {
-                    localBackupPreferences.pcBaseUrl = LocalBackupClient.normalize(url)
-                    localBackupPreferences.pcName = body.pcName ?: body.deviceName
-                    localBackupPreferences.pairingToken = token
-                    localBackupPreferences.lastError = null
-                    if (localBackupPreferences.autoBackupEnabled) {
-                        MediaBackupScheduler.ensurePeriodic(this@SettingsActivity)
-                        MediaBackupScheduler.enqueueNow(this@SettingsActivity, force = false)
+                MediaBackupScheduler.runExclusive {
+                    val current = localBackupPreferences.driveConnectionSnapshot()
+                    val preferredRootId = current?.rootFolderId?.takeIf {
+                        email.equals(current.email, ignoreCase = true)
                     }
-                    updateLocalBackupStatus()
-                    Toast.makeText(this@SettingsActivity, "백업 PC에 연결되었습니다.", Toast.LENGTH_SHORT).show()
-                } else {
-                    Toast.makeText(this@SettingsActivity, body?.message ?: "인증 키가 올바르지 않습니다.", Toast.LENGTH_LONG).show()
+                    val folders = withContext(Dispatchers.IO) {
+                        GoogleDriveApiClient(this@SettingsActivity).ensureBackupFolders(
+                            accessToken = token,
+                            preferredRootId = preferredRootId
+                        )
+                    }
+                    localBackupPreferences.saveDriveConnection(
+                        email = email,
+                        displayName = account.displayName,
+                        rootFolderId = folders.rootId
+                    )
                 }
+                if (localBackupPreferences.autoBackupEnabled) {
+                    MediaBackupScheduler.ensurePeriodic(this@SettingsActivity)
+                    MediaBackupScheduler.enqueueNow(this@SettingsActivity, force = false)
+                }
+                updateLocalBackupStatus()
+                Toast.makeText(
+                    this@SettingsActivity,
+                    "Google Drive의 'AI Smart Schedule Backups' 폴더에 연결했습니다.",
+                    Toast.LENGTH_LONG
+                ).show()
             } catch (e: Exception) {
-                Toast.makeText(this@SettingsActivity, "PC 연결 실패: ${e.message ?: "주소를 확인하세요."}", Toast.LENGTH_LONG).show()
+                showDriveConnectionError(e.message)
+                if (localBackupPreferences.autoBackupEnabled && localBackupPreferences.isDriveConnected) {
+                    MediaBackupScheduler.ensurePeriodic(this@SettingsActivity)
+                }
             } finally {
-                binding.btnPairBackupPc.isEnabled = true
+                binding.btnConnectGoogleDrive.isEnabled = true
             }
         }
     }
 
-    private fun testBackupPc() {
-        val url = binding.etBackupPcUrl.text?.toString()?.trim().orEmpty()
-        val token = binding.etBackupPairingToken.text?.toString()?.trim().orEmpty()
-        if (url.isBlank() || token.isBlank()) {
-            Toast.makeText(this, "PC 주소와 인증 키를 먼저 입력해 주세요.", Toast.LENGTH_SHORT).show()
+    private fun testGoogleDrive() {
+        val email = localBackupPreferences.driveAccountEmail
+        if (email.isNullOrBlank()) {
+            Toast.makeText(this, "먼저 Google Drive를 연결해 주세요.", Toast.LENGTH_SHORT).show()
             return
         }
 
-        binding.btnTestBackupPc.isEnabled = false
-        binding.tvBackupStatus.text = "상태: PC 연결 확인 중…"
+        binding.btnTestGoogleDrive.isEnabled = false
+        binding.tvBackupStatus.text = "상태: Google Drive 연결 확인 중…"
         lifecycleScope.launch {
-            try {
-                val response = withContext(Dispatchers.IO) {
-                    LocalBackupClient.service(url).health(token)
+            when (
+                val authorization = GoogleDriveAuthorization.authorizeSilently(
+                    this@SettingsActivity,
+                    email
+                )
+            ) {
+                is DriveAuthorizationState.Authorized -> {
+                    try {
+                        if (!authorization.accountEmail.equals(email, ignoreCase = true)) {
+                            throw IllegalStateException("연결한 Google 계정과 승인된 계정이 다릅니다.")
+                        }
+                        MediaBackupScheduler.runExclusive {
+                            val connection = localBackupPreferences.driveConnectionSnapshot()
+                                ?: throw IllegalStateException("Google Drive 연결 정보가 없습니다.")
+                            if (!connection.email.equals(email, ignoreCase = true)) {
+                                throw IllegalStateException("Google Drive 계정 연결이 변경되었습니다.")
+                            }
+                            localBackupPreferences.requireCurrent(connection)
+                            val folders = withContext(Dispatchers.IO) {
+                                GoogleDriveApiClient(this@SettingsActivity) {
+                                    localBackupPreferences.requireCurrent(connection)
+                                }.ensureBackupFolders(
+                                    authorization.accessToken,
+                                    connection.rootFolderId
+                                )
+                            }
+                            localBackupPreferences.saveDriveConnection(
+                                authorization.accountEmail,
+                                authorization.displayName ?: localBackupPreferences.driveAccountName,
+                                folders.rootId
+                            )
+                        }
+                        binding.tvBackupStatus.text = "상태: Google Drive 연결 정상"
+                        Toast.makeText(this@SettingsActivity, "Google Drive 연결이 정상입니다.", Toast.LENGTH_SHORT).show()
+                    } catch (e: Exception) {
+                        showDriveConnectionError(e.message)
+                    }
                 }
-                if (response.isSuccessful && response.body()?.success == true) {
-                    binding.tvBackupStatus.text = "상태: PC 연결 성공"
-                } else {
-                    binding.tvBackupStatus.text = "상태: 인증 실패 또는 PC 서버 오류"
+                DriveAuthorizationState.RequiresUserAction -> {
+                    binding.tvBackupStatus.text = "상태: Google Drive 재연결 필요"
+                    Toast.makeText(this@SettingsActivity, "'Google Drive 다시 연결'을 눌러 주세요.", Toast.LENGTH_LONG).show()
                 }
-            } catch (e: Exception) {
-                binding.tvBackupStatus.text = "상태: PC 연결 실패"
-            } finally {
-                binding.btnTestBackupPc.isEnabled = true
+                is DriveAuthorizationState.Failed -> showDriveConnectionError(authorization.message)
             }
+            binding.btnTestGoogleDrive.isEnabled = true
+        }
+    }
+
+    private fun disconnectGoogleDrive() {
+        val email = localBackupPreferences.driveAccountEmail
+        if (email.isNullOrBlank()) return
+
+        binding.btnDisconnectGoogleDrive.isEnabled = false
+        MediaBackupScheduler.cancel(this)
+        driveAuthorizationClient.revokeAccess(
+            GoogleDriveAuthorization.revokeRequest(email)
+        ).addOnSuccessListener {
+            lifecycleScope.launch {
+                MediaBackupScheduler.runExclusive {
+                    localBackupPreferences.clearDriveConnection()
+                }
+                loadLocalBackupSettings()
+                Toast.makeText(
+                    this@SettingsActivity,
+                    "Google Drive 연결을 해제했습니다.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }.addOnFailureListener { error ->
+            binding.btnDisconnectGoogleDrive.isEnabled = true
+            if (localBackupPreferences.autoBackupEnabled) {
+                MediaBackupScheduler.ensurePeriodic(this)
+            }
+            showDriveConnectionError(error.message)
         }
     }
 
     private fun enqueueBackupNow() {
-        val url = binding.etBackupPcUrl.text?.toString()?.trim().orEmpty()
-        val token = binding.etBackupPairingToken.text?.toString()?.trim().orEmpty()
-        if (url.isBlank() || token.isBlank()) {
-            Toast.makeText(this, "먼저 백업 PC를 인증해 주세요.", Toast.LENGTH_SHORT).show()
+        if (!localBackupPreferences.isDriveConnected) {
+            Toast.makeText(this, "먼저 Google Drive를 연결해 주세요.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!hasMediaPermission()) {
+            requestMediaPermission(MediaPermissionAction.BACKUP_NOW)
             return
         }
 
-        try {
-            localBackupPreferences.pcBaseUrl = LocalBackupClient.normalize(url)
-            localBackupPreferences.pairingToken = token
-            MediaBackupScheduler.enqueueNow(this, force = true)
-            Toast.makeText(this, "Wi-Fi 연결 시 사진·동영상 백업을 시작합니다.", Toast.LENGTH_SHORT).show()
-        } catch (_: IllegalArgumentException) {
-            Toast.makeText(this, "PC 주소 형식을 확인해 주세요.", Toast.LENGTH_SHORT).show()
+        enqueueBackupNowWithPermission()
+    }
+
+    private fun enqueueBackupNowWithPermission() {
+        MediaBackupScheduler.enqueueNow(this, force = true)
+        Toast.makeText(this, "Wi-Fi 연결 시 Google Drive 백업을 시작합니다.", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun setAutoBackupEnabled(enabled: Boolean) {
+        localBackupPreferences.autoBackupEnabled = enabled
+        if (enabled) {
+            MediaBackupScheduler.ensurePeriodic(this)
+            MediaBackupScheduler.enqueueNow(this, force = false)
+        } else {
+            MediaBackupScheduler.cancel(this)
         }
+        updateLocalBackupStatus()
+    }
+
+    private fun requestMediaPermission(action: MediaPermissionAction) {
+        pendingMediaPermissionAction = action
+        val permissions = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.READ_MEDIA_IMAGES)
+                add(Manifest.permission.READ_MEDIA_VIDEO)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    add(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+                }
+            } else {
+                add(Manifest.permission.READ_EXTERNAL_STORAGE)
+            }
+        }.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+
+        if (permissions.isEmpty()) {
+            pendingMediaPermissionAction = null
+            when (action) {
+                MediaPermissionAction.ENABLE_AUTO_BACKUP -> setAutoBackupEnabled(true)
+                MediaPermissionAction.BACKUP_NOW -> enqueueBackupNowWithPermission()
+            }
+        } else {
+            mediaPermissionLauncher.launch(permissions.toTypedArray())
+        }
+    }
+
+    private fun hasMediaPermission(): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
+            ) == PackageManager.PERMISSION_GRANTED
+        ) {
+            return true
+        }
+
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_IMAGES) ==
+                PackageManager.PERMISSION_GRANTED ||
+                ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_VIDEO) ==
+                PackageManager.PERMISSION_GRANTED
+        } else {
+            ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) ==
+                PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    private fun showDriveConnectionError(message: String?) {
+        val detail = message?.takeIf { it.isNotBlank() } ?: "Google Cloud 설정과 네트워크를 확인해 주세요."
+        binding.tvBackupStatus.text = "상태: Google Drive 연결 실패"
+        Toast.makeText(this, "Google Drive 연결 실패: $detail", Toast.LENGTH_LONG).show()
     }
 
     private fun loadServerUrl() {
@@ -431,5 +643,10 @@ class SettingsActivity : AppCompatActivity() {
                 binding.btnSave.isEnabled = true
             }
         }
+    }
+
+    private enum class MediaPermissionAction {
+        ENABLE_AUTO_BACKUP,
+        BACKUP_NOW
     }
 }

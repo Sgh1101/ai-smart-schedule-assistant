@@ -9,17 +9,18 @@ import android.os.Build
 import android.provider.MediaStore
 import android.util.Log
 import androidx.core.content.ContextCompat
-import com.aischedule.assistant.Constants
+import com.aischedule.assistant.data.DriveConnectionChangedException
+import com.aischedule.assistant.data.DriveConnectionSnapshot
 import com.aischedule.assistant.data.LocalBackupPreferences
-import com.aischedule.assistant.network.LocalBackupClient
-import com.aischedule.assistant.network.LocalBackupUploadResponse
+import com.aischedule.assistant.network.DriveBackupFolders
+import com.aischedule.assistant.network.DriveUnauthorizedException
+import com.aischedule.assistant.network.DriveUploadOutcome
+import com.aischedule.assistant.network.DriveWifiRequiredException
+import com.aischedule.assistant.network.GoogleDriveApiClient
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import okhttp3.MediaType.Companion.toMediaTypeOrNull
-import okhttp3.MultipartBody
-import okhttp3.RequestBody.Companion.toRequestBody
 import java.security.MessageDigest
-import java.util.UUID
 
 data class MediaBackupResult(
     val scanned: Int,
@@ -28,99 +29,95 @@ data class MediaBackupResult(
     val failed: Int
 )
 
-/** MediaStore 항목을 LAN의 PC 백업 서버로 전송합니다. */
+class MediaPermissionRequiredException : SecurityException(
+    "사진·동영상 권한이 필요합니다. 앱 설정에서 백업 기능을 다시 켜 주세요."
+)
+
+/** MediaStore 항목을 사용자가 연결한 Google Drive로 직접 전송합니다. */
 class MediaUploadHandler(private val context: Context) {
     private val appContext = context.applicationContext
     private val state = LocalBackupPreferences(appContext)
 
     suspend fun uploadPendingMedia(
-        baseUrl: String,
-        token: String,
+        accessToken: String,
+        connection: DriveConnectionSnapshot,
         onProgress: suspend (completed: Int, total: Int) -> Unit = { _, _ -> }
     ): MediaBackupResult {
+        if (!hasReadableMediaPermission()) throw MediaPermissionRequiredException()
+
+        state.requireCurrent(connection)
+        val drive = GoogleDriveApiClient(appContext) { state.requireCurrent(connection) }
+        val folders = drive.ensureBackupFolders(accessToken, connection.rootFolderId)
+        state.updateDriveRootFolder(connection, folders.rootId)
         val items = scanMedia()
-        val pendingItems = items.filterNot { state.isUploaded(it.mediaId) }
+        val pendingItems = items.filterNot { state.isUploaded(connection, it.mediaId) }
+        state.pendingCount = pendingItems.size
         var uploaded = 0
+        var driveDuplicates = 0
         var failed = 0
 
         pendingItems.forEachIndexed { index, item ->
             currentCoroutineContext().ensureActive()
-            val ok = try {
-                uploadSingleItem(baseUrl, token, item)
+            val outcome = try {
+                uploadSingleItem(drive, accessToken, folders, item)
+            } catch (e: DriveUnauthorizedException) {
+                throw e
+            } catch (e: DriveWifiRequiredException) {
+                throw e
+            } catch (e: DriveConnectionChangedException) {
+                throw e
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.w(TAG, "Media upload failed: ${item.displayName}", e)
-                false
+                null
             }
 
-            if (ok) {
-                state.markUploaded(item.mediaId)
-                uploaded++
-            } else {
-                failed++
+            when (outcome) {
+                DriveUploadOutcome.UPLOADED -> {
+                    state.markUploaded(connection, item.mediaId)
+                    uploaded++
+                }
+                DriveUploadOutcome.ALREADY_EXISTS -> {
+                    state.markUploaded(connection, item.mediaId)
+                    driveDuplicates++
+                }
+                null -> failed++
             }
+            state.pendingCount = pendingItems.size - (index + 1) + failed
             onProgress(index + 1, pendingItems.size)
         }
 
         return MediaBackupResult(
             scanned = items.size,
             uploaded = uploaded,
-            skipped = items.size - pendingItems.size,
+            skipped = items.size - pendingItems.size + driveDuplicates,
             failed = failed
         )
     }
 
-    private suspend fun uploadSingleItem(
-        baseUrl: String,
-        token: String,
+    private fun uploadSingleItem(
+        drive: GoogleDriveApiClient,
+        accessToken: String,
+        folders: DriveBackupFolders,
         item: MediaItem
-    ): Boolean {
+    ): DriveUploadOutcome {
         val fileSize = resolveFileSize(item)
-        val chunkSize = Constants.CHUNK_SIZE_BYTES
-        val totalChunks = ((fileSize + chunkSize - 1) / chunkSize).toInt().coerceAtLeast(1)
-        val uploadId = UUID.randomUUID().toString()
-        val service = LocalBackupClient.service(baseUrl)
-        val buffer = ByteArray(chunkSize)
-
-        appContext.contentResolver.openInputStream(item.uri)?.use { input ->
-            for (chunkIndex in 0 until totalChunks) {
-                currentCoroutineContext().ensureActive()
-                var read = 0
-                while (read < chunkSize) {
-                    val count = input.read(buffer, read, chunkSize - read)
-                    if (count <= 0) break
-                    read += count
-                }
-                if (read == 0 && chunkIndex > 0) return false
-
-                val chunkBytes = if (read == buffer.size) buffer else buffer.copyOf(read)
-                val part = MultipartBody.Part.createFormData(
-                    "file",
-                    item.displayName,
-                    chunkBytes.toRequestBody(item.mimeType.toMediaTypeOrNull())
-                )
-                val response = service.uploadChunk(
-                    token = token,
-                    file = part,
-                    uploadId = uploadId.asRequestBody(),
-                    chunkIndex = chunkIndex.toString().asRequestBody(),
-                    totalChunks = totalChunks.toString().asRequestBody(),
-                    filename = item.displayName.asRequestBody(),
-                    mediaId = item.mediaId.asRequestBody(),
-                    mimeType = item.mimeType.asRequestBody(),
-                    size = fileSize.toString().asRequestBody(),
-                    dateModified = item.dateModified.toString().asRequestBody()
-                )
-                val body: LocalBackupUploadResponse? = response.body()
-                if (!response.isSuccessful || body?.success != true) {
-                    Log.w(TAG, "Chunk $chunkIndex failed for ${item.displayName}: HTTP ${response.code()}")
-                    return false
-                }
-            }
-            return true
-        } ?: run {
-            Log.w(TAG, "Cannot open media stream: ${item.uri}")
-            return false
+        val parentId = if (item.mimeType.startsWith("video/", ignoreCase = true)) {
+            folders.videosId
+        } else {
+            folders.photosId
         }
+        return drive.uploadMedia(
+            accessToken = accessToken,
+            uri = item.uri,
+            displayName = item.displayName,
+            mimeType = item.mimeType,
+            size = fileSize,
+            dateModified = item.dateModified,
+            mediaId = item.mediaId,
+            parentFolderId = parentId
+        )
     }
 
     private fun scanMedia(): List<MediaItem> {
@@ -194,6 +191,8 @@ class MediaUploadHandler(private val context: Context) {
 
     private fun canQueryVideos(): Boolean = hasVideoPermission() || hasSelectedMediaPermission()
 
+    private fun hasReadableMediaPermission(): Boolean = canQueryImages() || canQueryVideos()
+
     private fun hasSelectedMediaPermission(): Boolean =
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
             ContextCompat.checkSelfPermission(
@@ -232,7 +231,9 @@ class MediaUploadHandler(private val context: Context) {
     private fun imageCollections(): List<Uri> {
         val collections = mutableListOf(MediaStore.Images.Media.INTERNAL_CONTENT_URI)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val volumes = linkedSetOf(MediaStore.VOLUME_EXTERNAL, MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            // Query concrete volumes only. VOLUME_EXTERNAL is a synthetic all-volume
+            // view and combining it with concrete volumes would upload items twice.
+            val volumes = linkedSetOf(MediaStore.VOLUME_EXTERNAL_PRIMARY)
             volumes.addAll(MediaStore.getExternalVolumeNames(appContext))
             volumes.forEach { collections += MediaStore.Images.Media.getContentUri(it) }
         } else {
@@ -245,7 +246,7 @@ class MediaUploadHandler(private val context: Context) {
     private fun videoCollections(): List<Uri> {
         val collections = mutableListOf(MediaStore.Video.Media.INTERNAL_CONTENT_URI)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val volumes = linkedSetOf(MediaStore.VOLUME_EXTERNAL, MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            val volumes = linkedSetOf(MediaStore.VOLUME_EXTERNAL_PRIMARY)
             volumes.addAll(MediaStore.getExternalVolumeNames(appContext))
             volumes.forEach { collections += MediaStore.Video.Media.getContentUri(it) }
         } else {
@@ -291,8 +292,6 @@ class MediaUploadHandler(private val context: Context) {
             .digest(source.toByteArray(Charsets.UTF_8))
             .joinToString("") { byte -> "%02x".format(byte) }
     }
-
-    private fun String.asRequestBody() = toRequestBody("text/plain".toMediaTypeOrNull())
 
     private data class MediaItem(
         val uri: Uri,

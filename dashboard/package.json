@@ -14,7 +14,6 @@
   },
   "dependencies": {
     "archiver": "^7.0.1",
-    "bonjour-service": "^1.2.1",
     "chokidar": "^3.6.0",
     "comcigan.js": "^1.1.3",
     "cors": "^2.8.5",

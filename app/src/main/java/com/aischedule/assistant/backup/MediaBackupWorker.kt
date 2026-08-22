@@ -14,10 +14,18 @@ import androidx.work.Data
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
 import com.aischedule.assistant.R
+import com.aischedule.assistant.data.DriveConnectionChangedException
+import com.aischedule.assistant.data.DriveConnectionSnapshot
 import com.aischedule.assistant.data.LocalBackupPreferences
-import com.aischedule.assistant.data.SessionManager
+import com.aischedule.assistant.network.DriveAuthorizationState
+import com.aischedule.assistant.network.DriveUnauthorizedException
+import com.aischedule.assistant.network.DriveWifiRequiredException
+import com.aischedule.assistant.network.GoogleDriveAuthorization
 import com.aischedule.assistant.ui.MainActivity
 import com.aischedule.assistant.util.NetworkUtils
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 class MediaBackupWorker(
     appContext: Context,
@@ -27,34 +35,46 @@ class MediaBackupWorker(
     private val notificationManager =
         applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
-    override suspend fun doWork(): Result {
+    override suspend fun doWork(): Result = MediaBackupScheduler.runExclusive {
+        doWorkExclusive()
+    }
+
+    private suspend fun doWorkExclusive(): Result {
         val force = inputData.getBoolean(KEY_FORCE, false)
         if (!force && !preferences.autoBackupEnabled) return Result.success()
-        if (!SessionManager(applicationContext).isLoggedIn) return Result.success()
 
-        // WorkManager's UNMETERED constraint blocks cellular in normal cases. Keep the
-        // transport check here as the final guard because an unmetered VPN/Ethernet
-        // network is not a valid phone-to-PC Wi-Fi path for this feature.
+        // UNMETERED alone can also match Ethernet or some VPNs. This final transport
+        // check guarantees that automatic Drive uploads never start on mobile data.
         if (!NetworkUtils.isWifiConnected(applicationContext)) return Result.retry()
 
-        val baseUrl = preferences.pcBaseUrl?.trim().orEmpty()
-        val token = preferences.pairingToken?.trim().orEmpty()
-        if (baseUrl.isBlank() || token.isBlank()) {
+        val connection = preferences.driveConnectionSnapshot()
+        if (connection == null) {
             preferences.pendingCount = -1
-            preferences.lastError = "백업 PC를 연결하고 인증 키를 입력해 주세요."
+            preferences.lastError = "Google Drive 계정을 연결해 주세요."
             return Result.failure()
         }
 
         setForeground(getForegroundInfo())
 
         return try {
-            val result = MediaUploadHandler(applicationContext).uploadPendingMedia(
-                baseUrl = baseUrl,
-                token = token
-            ) { completed, total ->
-                updateNotification(completed, total)
+            val authorization = GoogleDriveAuthorization.authorizeSilently(
+                applicationContext,
+                connection.email
+            )
+            val result = when (authorization) {
+                is DriveAuthorizationState.Authorized ->
+                    uploadWithAuthorization(authorization, connection)
+                DriveAuthorizationState.RequiresUserAction -> {
+                    preferences.lastError = "Google Drive 재연결이 필요합니다. 앱 설정에서 Drive 연결을 눌러 주세요."
+                    return Result.failure()
+                }
+                is DriveAuthorizationState.Failed -> {
+                    preferences.lastError = authorization.message
+                    return Result.retry()
+                }
             }
 
+            preferences.requireCurrent(connection)
             preferences.pendingCount = result.failed
             preferences.lastBackupAt = System.currentTimeMillis()
             if (result.failed == 0) {
@@ -64,11 +84,69 @@ class MediaBackupWorker(
                 preferences.lastError = "${result.failed}개 파일을 전송하지 못해 다음 Wi-Fi 연결에서 다시 시도합니다."
                 Result.retry()
             }
+        } catch (e: MediaPermissionRequiredException) {
+            preferences.lastError = e.message
+            Result.failure()
+        } catch (e: DriveUnauthorizedException) {
+            preferences.lastError = "Google Drive 연결이 만료되었습니다. 앱 설정에서 다시 연결해 주세요."
+            Result.failure()
+        } catch (_: DriveConnectionChangedException) {
+            // The settings screen owns the new connection and will enqueue fresh work.
+            Result.success()
+        } catch (e: DriveWifiRequiredException) {
+            preferences.lastError = e.message
+            Result.retry()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             preferences.lastError = e.message ?: "백업 중 알 수 없는 오류가 발생했습니다."
             Result.retry()
         }
     }
+
+    private suspend fun uploadWithAuthorization(
+        authorization: DriveAuthorizationState.Authorized,
+        connection: DriveConnectionSnapshot
+    ): MediaBackupResult {
+        preferences.requireCurrent(connection)
+        if (!authorization.accountEmail.equals(connection.email, ignoreCase = true)) {
+            throw DriveUnauthorizedException("연결한 Google 계정과 승인된 계정이 다릅니다.")
+        }
+
+        return try {
+            performUpload(authorization.accessToken, connection)
+        } catch (first: DriveUnauthorizedException) {
+            try {
+                GoogleDriveAuthorization.clearCachedToken(applicationContext, authorization.accessToken)
+            } catch (_: Exception) {
+            }
+            when (
+                val refreshed = GoogleDriveAuthorization.authorizeSilently(
+                    applicationContext,
+                    authorization.accountEmail
+                )
+            ) {
+                is DriveAuthorizationState.Authorized -> {
+                    if (!refreshed.accountEmail.equals(connection.email, ignoreCase = true)) {
+                        throw first
+                    }
+                    performUpload(refreshed.accessToken, connection)
+                }
+                else -> throw first
+            }
+        }
+    }
+
+    private suspend fun performUpload(
+        accessToken: String,
+        connection: DriveConnectionSnapshot
+    ): MediaBackupResult =
+        withContext(Dispatchers.IO) {
+            MediaUploadHandler(applicationContext).uploadPendingMedia(
+                accessToken,
+                connection
+            ) { completed, total -> updateNotification(completed, total) }
+        }
 
     override suspend fun getForegroundInfo(): ForegroundInfo {
         createNotificationChannel()
@@ -122,7 +200,7 @@ class MediaBackupWorker(
 
     companion object {
         private const val KEY_FORCE = "force_backup"
-        private const val CHANNEL_ID = "local_media_backup"
+        private const val CHANNEL_ID = "google_drive_media_backup"
         private const val NOTIFICATION_ID = 1002
 
         fun inputData(force: Boolean): Data =
